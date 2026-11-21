@@ -5,7 +5,6 @@ const CONFIG = {
 
   requestTimeoutMs: 8000,
   cacheTtlMs: 60 * 60 * 1000,
-  registryTtlMs: 6 * 60 * 60 * 1000,
   cachePrefix: 'ascl:v1:',
 };
 
@@ -90,42 +89,6 @@ export function currentPrefixes(body) {
     .map((entry) => entry.prefix);
 }
 
-function expandIpv6(address) {
-  let groups;
-  if (address.includes('::')) {
-    const [head, tail = ''] = address.split('::');
-    const headGroups = head ? head.split(':') : [];
-    const tailGroups = tail ? tail.split(':') : [];
-    const missing = 8 - headGroups.length - tailGroups.length;
-    groups = [...headGroups, ...Array(Math.max(0, missing)).fill('0'), ...tailGroups];
-  } else {
-    groups = address.split(':');
-  }
-  return groups.map((group) => group.padStart(4, '0')).join('');
-}
-
-export function sortPrefixes(prefixes) {
-  const key = (prefix) => {
-    const [address, length] = prefix.split('/');
-    const isV6 = prefix.includes(':');
-    const value = isV6
-      ? expandIpv6(address)
-      : address
-          .split('.')
-          .map((octet) => octet.padStart(3, '0'))
-          .join('');
-    return [isV6 ? 1 : 0, value, Number(length) || 0];
-  };
-
-  return [...prefixes].sort((a, b) => {
-    const [familyA, valueA, lengthA] = key(a);
-    const [familyB, valueB, lengthB] = key(b);
-    if (familyA !== familyB) return familyA - familyB;
-    if (valueA !== valueB) return valueA < valueB ? -1 : 1;
-    return lengthA - lengthB;
-  });
-}
-
 export function prefixCounts(prefixes) {
   let v4 = 0;
   let v6 = 0;
@@ -188,44 +151,10 @@ function renderUptime() {
   setInterval(tick, 1000);
 }
 
-function renderPrefixes(prefixes, latestTime) {
-  const tbody = $('prefix-rows');
-  if (!tbody || !prefixes.length) return;
-
-  const rows = prefixes.map((prefix) => {
-    const tr = document.createElement('tr');
-
-    const prefixCell = document.createElement('td');
-    prefixCell.className = 'prefix';
-    prefixCell.appendChild(document.createTextNode(prefix));
-
-    const descr = document.createElement('span');
-    descr.className = 'prefix-descr';
-    descr.dataset.prefix = prefix;
-    prefixCell.appendChild(descr);
-
-    const rpkiCell = document.createElement('td');
-    rpkiCell.className = 'rpki';
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.dataset.prefix = prefix;
-    badge.dataset.state = 'pending';
-    badge.textContent = 'rpki …';
-    rpkiCell.appendChild(badge);
-
-    tr.append(prefixCell, rpkiCell);
-    return tr;
-  });
-
-  replaceChildren(tbody, rows);
-
+function renderPrefixCounts(prefixes) {
   const counts = prefixCounts(prefixes);
   setText('ipv4-count', String(counts.v4));
   setText('ipv6-count', String(counts.v6));
-
-  if (latestTime) {
-    setText('prefix-caption', `seen by ripe ris at ${latestTime.replace('T', ' ')} utc`);
-  }
 }
 
 function renderWhois(records) {
@@ -269,56 +198,6 @@ function renderStatus(body) {
   setText('status-value', seen > 0 ? 'announced' : 'not visible');
 }
 
-async function fillRpki(prefix) {
-  const url = ripestat('rpki-validation', { prefix });
-  const { data } = await fetchJson(url, { cacheKey: `rpki:${prefix}`, ttl: CONFIG.registryTtlMs });
-  const status = data?.data?.status;
-
-  const badge = document.querySelector(`.badge[data-prefix="${CSS.escape(prefix)}"]`);
-  if (!badge) return;
-
-  if (!status) {
-    badge.dataset.state = 'unknown';
-    badge.textContent = 'rpki n/a';
-    return;
-  }
-
-  badge.dataset.state = status === 'valid' ? 'valid' : status === 'unknown' ? 'unknown' : 'invalid';
-  badge.textContent = `rpki ${status.replace('_', ' ')}`;
-}
-
-export function inetnumLabel(records) {
-  let descr = '';
-  let netname = '';
-
-  for (const record of records || []) {
-    for (const field of record || []) {
-      if (field.key === 'descr' && !descr) descr = String(field.value).trim();
-      if (field.key === 'netname' && !netname) netname = String(field.value).trim();
-    }
-  }
-
-  if (descr) return descr;
-  if (netname && !/^ORG-/i.test(netname)) return netname;
-  return '';
-}
-
-async function fillDescr(prefix) {
-  const url = ripestat('whois', { resource: prefix });
-  const { data } = await fetchJson(url, { cacheKey: `whois:${prefix}`, ttl: CONFIG.registryTtlMs });
-  if (!data) return;
-
-  const label = inetnumLabel(data?.data?.records);
-  const element = document.querySelector(`.prefix-descr[data-prefix="${CSS.escape(prefix)}"]`);
-  if (element) element.textContent = label;
-}
-
-async function enrichPrefixes(prefixes) {
-  for (const prefix of prefixes) {
-    await Promise.all([fillRpki(prefix), fillDescr(prefix)]);
-  }
-}
-
 function renderFreshness(entries) {
   const el = $('freshness');
   if (!el) return;
@@ -354,9 +233,8 @@ async function main() {
 
   const [announced, whois, routing] = await Promise.all(requests);
 
-  const prefixes = sortPrefixes(currentPrefixes(announced.data));
-  if (prefixes.length) renderPrefixes(prefixes, announced.data?.data?.latest_time);
-  else setText('prefix-empty', announced.data ? 'none announced' : 'unavailable');
+  const prefixes = currentPrefixes(announced.data);
+  if (prefixes.length) renderPrefixCounts(prefixes);
   if (whois.data) renderWhois(whois.data?.data?.records);
   if (routing.data) renderStatus(routing.data);
 
@@ -364,11 +242,6 @@ async function main() {
 
   if (announced.stale || whois.stale || routing.stale) {
     document.querySelector('.panel')?.classList.add('is-stale');
-  }
-
-  if (prefixes.length) {
-    const idle = window.requestIdleCallback || ((fn) => setTimeout(fn, 200));
-    idle(() => enrichPrefixes(prefixes));
   }
 }
 
